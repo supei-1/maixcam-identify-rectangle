@@ -3,18 +3,20 @@ from maix import image, camera, display, app, time, uart, nn
 import math
 import cv2
 import numpy as np
+import struct
 
 # ------------------ 配置与常量定义 ------------------
 
 # 串口通信常量
 UART_DEVICE = "/dev/ttyS0" # 根据实际连接的串口修改
 UART_BAUDRATE = 115200
+UART_SEND_EN = True
 
 # YOLO 目标检测配置
 YOLO_MODEL_PATHS = [
-    "/root/models/maixhub/293459/model_293459.mud",
-    "/root/models/model_293459.mud",
-    "model_293459.mud",
+    "/root/models/maixhub/293484/model_293484.mud",
+    "/root/models/model_293484.mud",
+    "model_293484.mud",
 ]
 YOLO_CONF_THRESHOLD = 0.5
 YOLO_IOU_THRESHOLD = 0.45
@@ -65,21 +67,22 @@ class VisionTracker:
                 last_error = e
                 print(f"Could not load YOLO model: {model_path}")
 
-        print("Error: YOLO model not found. Copy model_293459.mud and model_293459.cvimodel to MaixCAM first.")
-        print("Recommended device path: /root/models/maixhub/293459/")
+        print(f"Error: YOLO model not found. Tried: {YOLO_MODEL_PATHS}")
         raise last_error
 
-    # --- 数据发送函数 ---
-    def sending_data(self, x, y, pw, ph):
-        center_x, center_y = self.frame_width // 2, self.frame_height // 2
-        outx = max(-100, min(100, x - center_x))
-        outy = max(-100, min(100, y - center_y))
-        pw = max(0, min(255, pw))
-        ph = max(0, min(255, ph))
+    # --- 与 track.py 一致的数据发送函数 ---
+    def send_tracking(self, dx, dy, detected):
+        dx = int(dx) if detected else 0
+        dy = int(dy) if detected else 0
+        payload = struct.pack("<hh", dx, dy) + (b'\x01' if detected else b'\x00')
+        checksum = 0xAA
+        for b in payload:
+            checksum ^= b
+        self.uart.write(b'\xAA' + payload + bytes([checksum]))
 
-        data_packet = bytearray([0xaa, 0, outx & 0xFF, outy & 0xFF, pw, ph, 0, 0, 0, 0xbb])
-        # print(f"Sending: X_dev={outx}, Y_dev={outy}, PW={pw}, PH={ph}") # 调试时可取消注释
-        self.uart.write(bytes(data_packet))
+    def send_tracking_point(self, x, y, detected):
+        center_x, center_y = self.frame_width // 2, self.frame_height // 2
+        self.send_tracking(x - center_x, y - center_y, detected)
 
     def _is_target_object(self, obj):
         if YOLO_TARGET_LABEL is None:
@@ -249,7 +252,8 @@ class VisionTracker:
                         self.current_point_x = point_x
                         self.current_point_y = point_y
 
-                        self.sending_data(point_x, point_y, target.w // 2, target.h // 2)
+                        if UART_SEND_EN:
+                            self.send_tracking_point(point_x, point_y, True)
 
                         self.circle_point_angle = (self.circle_point_angle + self.angle_increment) % 360
                 else:
@@ -278,13 +282,17 @@ class VisionTracker:
                         self.current_point_x = point_x
                         self.current_point_y = point_y
 
-                        self.sending_data(point_x, point_y, target.w // 2, target.h // 2)
+                        if UART_SEND_EN:
+                            self.send_tracking_point(point_x, point_y, True)
 
                         self.circle_point_angle = (self.circle_point_angle + self.angle_increment) % 360
 
                 label = self.detector.labels[target.class_id]
                 img.draw_string(target.x, target.y, f"{label}: {target.score:.2f}", image.COLOR_RED)
                 img.draw_cross(self.current_point_x, self.current_point_y, color=image.COLOR_BLUE, size=5, thickness=2)
+            else:
+                if UART_SEND_EN:
+                    self.send_tracking(0, 0, False)
 
             self.disp.show(img)
 
