@@ -60,3 +60,4 @@
   - `MAX_TARGET_MISS_FRAMES = 3`
   - added `PROJECTED_CIRCLE_STEP_DEG = 30` to reduce projected-circle drawing overhead
 - On-device feedback: the current version can track the rectangle. Commit this as a working perspective-tracking checkpoint.
+- Reverted the later tolerant-acquisition experiment after on-device feedback that it performed worse. The code is back to commit `002d234` behavior; only this progress note remains as a record not to repeat that exact approach.
