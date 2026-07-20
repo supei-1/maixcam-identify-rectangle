@@ -1,63 +1,49 @@
 # 导入必要的模块
-from maix import image, camera, display, app, time, uart, touchscreen
+from maix import image, camera, display, app, time, uart, nn
 import math
-import json # 导入 json 模块用于文件操作
+import cv2
+import numpy as np
 
 # ------------------ 配置与常量定义 ------------------
-
-# 屏幕与摄像头参数
-SCREEN_WIDTH, SCREEN_HEIGHT = 320, 240
-CAMERA_RESOLUTION = (SCREEN_WIDTH, SCREEN_HEIGHT)
 
 # 串口通信常量
 UART_DEVICE = "/dev/ttyS0" # 根据实际连接的串口修改
 UART_BAUDRATE = 115200
 
-# ------------------ 配置文件路径 ------------------
-CONFIG_FILE = "/root/tracker_config.json"
+# YOLO 目标检测配置
+YOLO_MODEL_PATHS = [
+    "/root/models/maixhub/293459/model_293459.mud",
+    "/root/models/model_293459.mud",
+    "model_293459.mud",
+]
+YOLO_CONF_THRESHOLD = 0.5
+YOLO_IOU_THRESHOLD = 0.45
+YOLO_TARGET_LABEL = "矩形"
 
-# LAB 参数范围常量
-PARAM_RANGES = {
-    "L_min": (0, 100), "L_max": (0, 100),
-    "A_min": (-128, 127), "A_max": (-128, 127),
-    "B_min": (-128, 127), "B_max": (-128, 127)
-}
+# YOLO 框内四角检测配置
+ROI_EXPAND_PIXELS = 8
+MIN_QUAD_AREA_RATIO = 0.20
+APPROX_EPSILON_RATIOS = [0.02, 0.03, 0.04]
+ADAPTIVE_BLOCK_SIZE = 31
+ADAPTIVE_C = 8
 
-# 其他常量
-ADJUST_STEP = 2
-TOUCH_DEBOUNCE_MS = 180
-BUTTON_MARGIN_X = 4
-BUTTON_MARGIN_Y = 4
+# 纸张实际尺寸与虚拟圆半径 (cm)
+PAPER_WIDTH_CM = 17.4
+PAPER_HEIGHT_CM = 26.0
+CIRCLE_RADIUS_CM = 6.0
+PROJECTED_CIRCLE_STEP_DEG = 30
 
 # ------------------ 核心类定义 ------------------
 
 class VisionTracker:
     def __init__(self):
         # 硬件初始化
-        self.cam = camera.Camera(*CAMERA_RESOLUTION)
+        self.detector = self._load_yolo_model()
+        self.frame_width = self.detector.input_width()
+        self.frame_height = self.detector.input_height()
+        self.cam = camera.Camera(self.frame_width, self.frame_height, self.detector.input_format())
         self.disp = display.Display()
-        self.ts = touchscreen.TouchScreen()
         self.uart = uart.UART(UART_DEVICE, UART_BAUDRATE)
-
-        # 阈值参数 (默认值)
-        self.thresholds = {
-            "black": {"L_min": 0, "L_max": 42, "A_min": -20, "A_max": 20, "B_min": -20, "B_max": 20},
-            "white": {"L_min": 55, "L_max": 100, "A_min": -20, "A_max": 20, "B_min": -20, "B_max": 20}
-        }
-
-        # --- 启动时加载LAB阈值配置 ---
-        self._load_config()
-
-        # UI 状态变量
-        self.editing_target = "black" # 当前调节的目标: "black" 或 "white"
-        self.in_binary_mode = False
-        self.exit_flag = False
-        self.selected_param = None
-        self.touch_was_pressed = False
-        self.last_param_adjust_time = 0
-        self.ui_img = image.Image(SCREEN_WIDTH, SCREEN_HEIGHT)
-        self.buttons = {"exit": None, "binary": None, "target": None, "params": {}}
-        self._init_ui()
 
         # --- 圆形轨迹相关参数 ---
         self.circle_point_angle = 0      # 圆上点的当前角度(0-360)
@@ -66,242 +52,239 @@ class VisionTracker:
         self.last_point_send_time = 0    # 上次发送点的时间戳
         
         # --- 用于存储当前点的位置 ---
-        self.current_point_x = SCREEN_WIDTH // 2
-        self.current_point_y = SCREEN_HEIGHT // 2
+        self.current_point_x = self.frame_width // 2
+        self.current_point_y = self.frame_height // 2
 
+    def _load_yolo_model(self):
+        last_error = None
+        for model_path in YOLO_MODEL_PATHS:
+            try:
+                print(f"Trying YOLO model: {model_path}")
+                return nn.YOLOv5(model=model_path, dual_buff=True)
+            except Exception as e:
+                last_error = e
+                print(f"Could not load YOLO model: {model_path}")
 
-    # --- 加载和保存配置 ---
-    def _load_config(self):
-        try:
-            with open(CONFIG_FILE, "r") as f:
-                config_data = json.load(f)
-                # 验证加载的数据是否完整
-                if "black" in config_data and "white" in config_data:
-                    self.thresholds = config_data
-                    print(f"Successfully loaded thresholds from {CONFIG_FILE}")
-                else:
-                    print("Config file is incomplete. Using default thresholds.")
-        except (OSError, ValueError):
-            print(f"Config file not found or invalid. Using default thresholds.")
-            pass # 文件不存在或格式错误，则使用默认值
-
-    def _save_config(self):
-        try:
-            with open(CONFIG_FILE, "w") as f:
-                json.dump(self.thresholds, f)
-                print(f"Successfully saved thresholds to {CONFIG_FILE}")
-        except OSError as e:
-            print(f"Error: Could not save config file. {e}")
-
-    # --- UI 辅助函数 ---
-    def _init_ui(self):
-        self.ui_img.draw_rect(0, 0, self.ui_img.width(), self.ui_img.height(), image.COLOR_WHITE)
-        self.buttons["exit"] = self._draw_button("< Exit", x=SCREEN_WIDTH - self._get_button_width("< Exit"), y=0)
-        self.buttons["binary"] = self._draw_button("< Binary", x=(SCREEN_WIDTH - self._get_button_width("< Binary")) // 2, y=0)
-        self.buttons["target"] = self._draw_button("< Target", x=SCREEN_WIDTH - self._get_button_width("< Target") - self._get_button_width("< Exit"), y=0)
-
-        param_labels = ["<L_min", "<L_max", "<A_min", "<A_max", "<B_min", "<B_max"]
-        y_offset = 0
-        for label in param_labels:
-            self.buttons["params"][label] = self._draw_button(label, x=0, y=y_offset)
-            y_offset += self.buttons["params"][label][3]
-
-    def _get_text_size(self, text): return image.string_size(text)
-    def _get_button_width(self, text): return 2 * BUTTON_MARGIN_X + self._get_text_size(text)[0]
-    def _get_button_height(self, text): return 2 * BUTTON_MARGIN_Y + self._get_text_size(text)[1]
-    def _draw_button(self, text, x, y):
-        w, h = self._get_button_width(text), self._get_button_height(text)
-        self.ui_img.draw_rect(x, y, w, h, image.COLOR_WHITE, 2)
-        self.ui_img.draw_string(x + BUTTON_MARGIN_X, y + BUTTON_MARGIN_Y, text, image.COLOR_WHITE)
-        return [x, y, w, h]
-    def _is_touch_in_button(self, x, y, btn_pos): return (btn_pos[0] < x < btn_pos[0] + btn_pos[2]) and (btn_pos[1] < y < btn_pos[1] + btn_pos[3])
-
-    def _update_ui_status(self, img):
-        status_y = sum(btn[3] for btn in self.buttons["params"].values()) + 10
-        img.draw_rect(0, status_y, SCREEN_WIDTH, SCREEN_HEIGHT - status_y, image.COLOR_WHITE)
-
-        target_text = f"Editing: {self.editing_target.upper()}"
-        img.draw_string(SCREEN_WIDTH - 150, status_y + 20, target_text, image.COLOR_BLUE)
-
-        current_params = self.thresholds[self.editing_target]
-        for i, (param, value) in enumerate(current_params.items()):
-            color = image.COLOR_RED if param == self.selected_param else image.COLOR_BLACK
-            img.draw_string(10, status_y + i * 15, f"{param}: {value}", color)
-        mode_text = "Binary: ON" if self.in_binary_mode else "Binary: OFF"
-        img.draw_string(SCREEN_WIDTH - 150, status_y, mode_text, image.COLOR_BLACK)
-
-    def _handle_touch(self, x, y, is_new_press, current_time):
-        if self._is_touch_in_button(x, y, self.buttons["exit"]):
-            if is_new_press: self.exit_flag = True
-        elif self._is_touch_in_button(x, y, self.buttons["binary"]):
-            if is_new_press: self.in_binary_mode = not self.in_binary_mode
-        elif self._is_touch_in_button(x, y, self.buttons["target"]):
-            if is_new_press:
-                self.editing_target = "white" if self.editing_target == "black" else "black"
-        else:
-            for label, btn_pos in self.buttons["params"].items():
-                if self._is_touch_in_button(x, y, btn_pos):
-                    if is_new_press: self.selected_param = label[1:]
-                    return
-            if x > SCREEN_WIDTH / 2 and self.selected_param:
-                if is_new_press or current_time - self.last_param_adjust_time >= TOUCH_DEBOUNCE_MS:
-                    self._adjust_param(y)
-                    self.last_param_adjust_time = current_time
-
-    def _adjust_param(self, touch_y):
-        param = self.selected_param
-        if param is None:
-            return
-        param_range = PARAM_RANGES.get(param)
-        if param_range is None:
-            return
-        min_val, max_val = param_range
-        current_params = self.thresholds[self.editing_target]
-        current_value = current_params.get(param)
-        if current_value is None:
-            return
-        if touch_y < SCREEN_HEIGHT / 2: new_val = current_value + ADJUST_STEP
-        else: new_val = current_value - ADJUST_STEP
-        current_params[param] = max(min_val, min(new_val, max_val))
-
-    # --- 阈值调节主函数 ---
-    def run_threshold_adjust(self):
-        print("Starting Threshold Adjustment UI...")
-        self.exit_flag = False # 重置退出标志
-        while not self.exit_flag:
-            img = self.cam.read()
-            original_img = img.copy()
-            img.draw_image(0, 0, self.ui_img)
-
-            current_params = self.thresholds[self.editing_target]
-            current_threshold_tuple = tuple(current_params.values())
-
-            if self.in_binary_mode:
-                max_btn_width = max(btn[2] for btn in self.buttons["params"].values())
-                top_btn_height = self.buttons["exit"][3]
-                binary_area = {
-                    "x": max_btn_width + 5, "y": top_btn_height + 5,
-                    "w": SCREEN_WIDTH - max_btn_width - 10, "h": SCREEN_HEIGHT - top_btn_height - 130
-                }
-                crop = original_img.crop(binary_area["x"], binary_area["y"], binary_area["w"], binary_area["h"])
-                crop.binary([current_threshold_tuple])
-                img.draw_image(binary_area["x"], binary_area["y"], crop)
-                img.draw_rect(binary_area["x"], binary_area["y"], binary_area["w"], binary_area["h"], image.COLOR_RED, 1)
-
-            touch_x, touch_y, pressed = self.ts.read()
-            if pressed:
-                adj_x, adj_y = image.resize_map_pos_reverse(SCREEN_WIDTH, SCREEN_HEIGHT, self.disp.width(), self.disp.height(), image.Fit.FIT_CONTAIN, touch_x, touch_y)
-                current_time = time.ticks_ms()
-                is_new_press = not self.touch_was_pressed
-                self._handle_touch(adj_x, adj_y, is_new_press, current_time)
-                self.touch_was_pressed = True
-            else:
-                self.touch_was_pressed = False
-
-            self._update_ui_status(img)
-            self.disp.show(img)
-
-        # --- 退出时保存配置 ---
-        self._save_config()
-
-        final_thr_black = tuple(self.thresholds["black"].values())
-        final_thr_write = tuple(self.thresholds["white"].values())
-        return final_thr_black, final_thr_write
+        print("Error: YOLO model not found. Copy model_293459.mud and model_293459.cvimodel to MaixCAM first.")
+        print("Recommended device path: /root/models/maixhub/293459/")
+        raise last_error
 
     # --- 数据发送函数 ---
     def sending_data(self, x, y, pw, ph):
-        center_x, center_y = SCREEN_WIDTH // 2, SCREEN_HEIGHT // 2
+        center_x, center_y = self.frame_width // 2, self.frame_height // 2
         outx = max(-100, min(100, x - center_x))
         outy = max(-100, min(100, y - center_y))
+        pw = max(0, min(255, pw))
+        ph = max(0, min(255, ph))
 
         data_packet = bytearray([0xaa, 0, outx & 0xFF, outy & 0xFF, pw, ph, 0, 0, 0, 0xbb])
         # print(f"Sending: X_dev={outx}, Y_dev={outy}, PW={pw}, PH={ph}") # 调试时可取消注释
         self.uart.write(bytes(data_packet))
 
+    def _is_target_object(self, obj):
+        if YOLO_TARGET_LABEL is None:
+            return True
+        return self.detector.labels[obj.class_id] == YOLO_TARGET_LABEL
+
+    def _select_best_yolo_object(self, objs):
+        best = None
+        for obj in objs:
+            if not self._is_target_object(obj):
+                continue
+            if best is None:
+                best = obj
+                continue
+            if obj.score > best.score:
+                best = obj
+            elif obj.score == best.score and obj.w * obj.h > best.w * best.h:
+                best = obj
+        return best
+
+    def _expanded_roi(self, obj):
+        x = max(0, obj.x - ROI_EXPAND_PIXELS)
+        y = max(0, obj.y - ROI_EXPAND_PIXELS)
+        x2 = min(self.frame_width, obj.x + obj.w + ROI_EXPAND_PIXELS)
+        y2 = min(self.frame_height, obj.y + obj.h + ROI_EXPAND_PIXELS)
+        return x, y, x2 - x, y2 - y
+
+    def _order_points(self, points):
+        pts = np.array(points, dtype=np.float32).reshape(4, 2)
+        ordered = np.zeros((4, 2), dtype=np.float32)
+
+        point_sum = pts.sum(axis=1)
+        ordered[0] = pts[np.argmin(point_sum)] # top-left
+        ordered[2] = pts[np.argmax(point_sum)] # bottom-right
+
+        point_diff = np.diff(pts, axis=1).reshape(4)
+        ordered[1] = pts[np.argmin(point_diff)] # top-right
+        ordered[3] = pts[np.argmax(point_diff)] # bottom-left
+        return ordered
+
+    def _find_quad_in_roi(self, img_cv, roi):
+        roi_x, roi_y, roi_w, roi_h = roi
+        if roi_w <= 0 or roi_h <= 0:
+            return None
+
+        crop = img_cv[roi_y:roi_y + roi_h, roi_x:roi_x + roi_w]
+        gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
+        blur = cv2.GaussianBlur(gray, (5, 5), 0)
+        binary = cv2.adaptiveThreshold(
+            blur,
+            255,
+            cv2.ADAPTIVE_THRESH_MEAN_C,
+            cv2.THRESH_BINARY_INV,
+            ADAPTIVE_BLOCK_SIZE,
+            ADAPTIVE_C,
+        )
+
+        contours, _ = cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        best_quad = None
+        best_area = 0
+        min_area = roi_w * roi_h * MIN_QUAD_AREA_RATIO
+
+        for contour in contours:
+            area = cv2.contourArea(contour)
+            if area < min_area:
+                continue
+
+            perimeter = cv2.arcLength(contour, True)
+            for epsilon_ratio in APPROX_EPSILON_RATIOS:
+                approx = cv2.approxPolyDP(contour, epsilon_ratio * perimeter, True)
+                if len(approx) != 4:
+                    continue
+                if area > best_area:
+                    quad = approx.reshape(4, 2).astype(np.float32)
+                    quad[:, 0] += roi_x
+                    quad[:, 1] += roi_y
+                    best_quad = quad
+                    best_area = area
+                break
+
+        if best_quad is None:
+            return None
+        return self._order_points(best_quad)
+
+    def _point_distance(self, p1, p2):
+        return math.sqrt((p1[0] - p2[0]) ** 2 + (p1[1] - p2[1]) ** 2)
+
+    def _get_paper_size(self, ordered):
+        tl, tr, br, bl = ordered
+        avg_w = (self._point_distance(tl, tr) + self._point_distance(bl, br)) / 2
+        avg_h = (self._point_distance(tl, bl) + self._point_distance(tr, br)) / 2
+        if avg_w > avg_h:
+            return PAPER_HEIGHT_CM, PAPER_WIDTH_CM
+        return PAPER_WIDTH_CM, PAPER_HEIGHT_CM
+
+    def _get_perspective_matrix(self, ordered, paper_w, paper_h):
+        src = np.array(
+            [
+                [0, 0],
+                [paper_w, 0],
+                [paper_w, paper_h],
+                [0, paper_h],
+            ],
+            dtype=np.float32,
+        )
+        return cv2.getPerspectiveTransform(src, ordered)
+
+    def _map_paper_point_to_image(self, matrix, paper_x, paper_y):
+        point = np.array([[[paper_x, paper_y]]], dtype=np.float32)
+        mapped = cv2.perspectiveTransform(point, matrix)[0][0]
+        return int(mapped[0]), int(mapped[1])
+
+    def _draw_quad(self, img, ordered):
+        for i in range(4):
+            x1, y1 = int(ordered[i][0]), int(ordered[i][1])
+            x2, y2 = int(ordered[(i + 1) % 4][0]), int(ordered[(i + 1) % 4][1])
+            img.draw_line(x1, y1, x2, y2, image.COLOR_GREEN, thickness=2)
+        for point in ordered:
+            img.draw_cross(int(point[0]), int(point[1]), color=image.COLOR_GREEN, size=5, thickness=2)
+
+    def _draw_projected_circle(self, img, matrix, paper_w, paper_h):
+        last_point = None
+        for angle in range(0, 361, PROJECTED_CIRCLE_STEP_DEG):
+            rad_angle = math.radians(angle)
+            paper_x = paper_w / 2 + CIRCLE_RADIUS_CM * math.cos(rad_angle)
+            paper_y = paper_h / 2 + CIRCLE_RADIUS_CM * math.sin(rad_angle)
+            point = self._map_paper_point_to_image(matrix, paper_x, paper_y)
+            if last_point:
+                img.draw_line(last_point[0], last_point[1], point[0], point[1], image.COLOR_YELLOW, thickness=2)
+            last_point = point
+
     # --- 追踪主函数 ---
-    def run_ported_tracking(self, thr_black, thr_write):
-        print("\nStarting Ported Tracking Mode...")
-        target_offset = [0, 0] # 目标中心偏移量
+    def run_yolo_tracking(self):
+        print("\nStarting YOLO Tracking Mode...")
 
         while not app.need_exit():
             img = self.cam.read()
+            objs = self.detector.detect(img, conf_th=YOLO_CONF_THRESHOLD, iou_th=YOLO_IOU_THRESHOLD, sort=1)
+            target = self._select_best_yolo_object(objs)
 
-            black_blobs = img.find_blobs([thr_black], merge=False)
+            if target:
+                roi = self._expanded_roi(target)
+                img_cv = image.image2cv(img, False, False)
+                ordered = self._find_quad_in_roi(img_cv, roi)
 
-            if black_blobs:
-                black_blobs.sort(key=lambda b: b.area(), reverse=True)
+                img.draw_rect(target.x, target.y, target.w, target.h, image.COLOR_RED, thickness=2)
+                img.draw_rect(roi[0], roi[1], roi[2], roi[3], image.COLOR_BLUE, thickness=1)
 
-                for single_black_blob in black_blobs:
-                    if single_black_blob.w() == 0 or single_black_blob.h() == 0: continue
-                    density = single_black_blob.pixels() / (single_black_blob.w() * single_black_blob.h())
+                if ordered is not None:
+                    paper_w, paper_h = self._get_paper_size(ordered)
+                    matrix = self._get_perspective_matrix(ordered, paper_w, paper_h)
+                    center_x, center_y = self._map_paper_point_to_image(matrix, paper_w / 2, paper_h / 2)
 
-                    if density < 0.4:
-                        write_blobs = img.find_blobs([thr_write], pixels_threshold=1000, roi=single_black_blob.rect(), merge=False)
+                    self._draw_quad(img, ordered)
+                    self._draw_projected_circle(img, matrix, paper_w, paper_h)
+                    img.draw_cross(center_x, center_y, color=image.COLOR_YELLOW, size=8, thickness=2)
 
-                        if write_blobs:
-                            largest_white = max(write_blobs, key=lambda b: b.area())
+                    current_time = time.ticks_ms()
+                    if current_time - self.last_point_send_time > self.point_send_interval:
+                        self.last_point_send_time = current_time
 
-                            area_ratio = largest_white.pixels() / single_black_blob.pixels() if single_black_blob.pixels() > 0 else 0
-                            is_area_ratio_ok = 1.5 < area_ratio < 8.0
+                        rad_angle = math.radians(self.circle_point_angle)
+                        paper_x = paper_w / 2 + CIRCLE_RADIUS_CM * math.cos(rad_angle)
+                        paper_y = paper_h / 2 + CIRCLE_RADIUS_CM * math.sin(rad_angle)
+                        point_x, point_y = self._map_paper_point_to_image(matrix, paper_x, paper_y)
 
-                            center_dist_x = abs(largest_white.cx() - single_black_blob.cx())
-                            center_dist_y = abs(largest_white.cy() - single_black_blob.cy())
-                            is_center_close = center_dist_x < 15 and center_dist_y < 15
+                        self.current_point_x = point_x
+                        self.current_point_y = point_y
 
-                            if is_area_ratio_ok and is_center_close:
-                                # --- 目标已确认，开始处理圆形轨迹 ---
+                        self.sending_data(point_x, point_y, target.w // 2, target.h // 2)
 
-                                # 计算虚拟圆的像素半径
-                                center_x = largest_white.cx()
-                                center_y = largest_white.cy()
+                        self.circle_point_angle = (self.circle_point_angle + self.angle_increment) % 360
+                else:
+                    center_x = target.x + target.w // 2
+                    center_y = target.y + target.h // 2
 
-                                # 纸张实际尺寸与虚拟圆半径 (cm)
-                                PAPER_WIDTH_CM = 17.4
-                                PAPER_HEIGHT_CM = 26.0
-                                CIRCLE_RADIUS_CM = 6.0
+                    # 找不到四角时，退回普通 YOLO 水平框估算
+                    if target.w > target.h: # 横向放置
+                        radius_from_w = target.w * (CIRCLE_RADIUS_CM / PAPER_HEIGHT_CM)
+                        radius_from_h = target.h * (CIRCLE_RADIUS_CM / PAPER_WIDTH_CM)
+                    else: # 纵向放置
+                        radius_from_w = target.w * (CIRCLE_RADIUS_CM / PAPER_WIDTH_CM)
+                        radius_from_h = target.h * (CIRCLE_RADIUS_CM / PAPER_HEIGHT_CM)
 
-                                pixel_w = largest_white.w()
-                                pixel_h = largest_white.h()
+                    pixel_radius = (radius_from_w + radius_from_h) / 2
+                    img.draw_circle(center_x, center_y, int(pixel_radius), color=image.COLOR_YELLOW, thickness=2)
 
-                                # 判断纸张是横向还是纵向放置，以正确应用比例
-                                if pixel_w > pixel_h: # 横向放置
-                                    radius_from_w = pixel_w * (CIRCLE_RADIUS_CM / PAPER_HEIGHT_CM)
-                                    radius_from_h = pixel_h * (CIRCLE_RADIUS_CM / PAPER_WIDTH_CM)
-                                else: # 纵向放置
-                                    radius_from_w = pixel_w * (CIRCLE_RADIUS_CM / PAPER_WIDTH_CM)
-                                    radius_from_h = pixel_h * (CIRCLE_RADIUS_CM / PAPER_HEIGHT_CM)
+                    current_time = time.ticks_ms()
+                    if current_time - self.last_point_send_time > self.point_send_interval:
+                        self.last_point_send_time = current_time
 
-                                # 取平均值以增加在倾斜视角下的稳定性
-                                pixel_radius = (radius_from_w + radius_from_h) / 2
+                        rad_angle = math.radians(self.circle_point_angle)
+                        point_x = center_x + int(pixel_radius * math.cos(rad_angle))
+                        point_y = center_y + int(pixel_radius * math.sin(rad_angle))
 
-                                # 在图像上绘制虚拟圆
-                                img.draw_circle(center_x, center_y, int(pixel_radius), color=image.COLOR_YELLOW, thickness=2)
+                        self.current_point_x = point_x
+                        self.current_point_y = point_y
 
-                                # 按时间间隔，更新点的位置并发送数据
-                                current_time = time.ticks_ms()
-                                if current_time - self.last_point_send_time > self.point_send_interval:
-                                    self.last_point_send_time = current_time
+                        self.sending_data(point_x, point_y, target.w // 2, target.h // 2)
 
-                                    # 计算当前角度在圆周上的点的坐标 (顺时针)
-                                    rad_angle = math.radians(self.circle_point_angle)
-                                    point_x = center_x + int(pixel_radius * math.cos(rad_angle))
-                                    point_y = center_y + int(pixel_radius * math.sin(rad_angle))
+                        self.circle_point_angle = (self.circle_point_angle + self.angle_increment) % 360
 
-                                    # 更新当前点的位置，用于持续绘制
-                                    self.current_point_x = point_x
-                                    self.current_point_y = point_y
-
-                                    # 发送该点的数据
-                                    self.sending_data(point_x, point_y, largest_white.w() // 2, largest_white.h() // 2)
-
-                                    # 更新角度，为下一个点做准备
-                                    self.circle_point_angle = (self.circle_point_angle + self.angle_increment) % 360
-
-                                # 在每一帧都绘制当前点
-                                img.draw_cross(self.current_point_x, self.current_point_y, color=image.COLOR_BLUE, size=5, thickness=2)
-
-                                # 找到有效目标后，跳出对当前帧其他黑色色块的检查
-                                break
+                label = self.detector.labels[target.class_id]
+                img.draw_string(target.x, target.y, f"{label}: {target.score:.2f}", image.COLOR_RED)
+                img.draw_cross(self.current_point_x, self.current_point_y, color=image.COLOR_BLUE, size=5, thickness=2)
 
             self.disp.show(img)
 
@@ -309,12 +292,5 @@ class VisionTracker:
 if __name__ == "__main__":
     tracker = VisionTracker()
 
-    # 运行阈值调节界面
-    final_thr_black, final_thr_write = tracker.run_threshold_adjust()
-
-    print("\nAdjustment complete!")
-    print(f"Final Black Threshold: {final_thr_black}")
-    print(f"Final White Threshold: {final_thr_write}")
-
-    # 使用调节好的阈值进入追踪模式
-    tracker.run_ported_tracking(final_thr_black, final_thr_write)
+    # 使用 YOLO 模型进入追踪模式
+    tracker.run_yolo_tracking()
